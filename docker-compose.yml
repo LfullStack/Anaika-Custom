@@ -1,0 +1,26 @@
+name: anaika
+
+services:
+  anaika:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: anaika
+    restart: unless-stopped
+    ports:
+      - '${PORT:-5174}:5174'
+    environment:
+      NODE_ENV: production
+      PORT: 5174
+      DATA_DIR: /app/data
+      UPLOAD_DIR: /app/uploads
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - anaika-data:/app/data
+      - anaika-uploads:/app/uploads
+
+volumes:
+  anaika-data:
+  anaika-uploads:
