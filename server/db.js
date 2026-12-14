@@ -1,29 +1,44 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { getStore as getNetlifyStore } from '@netlify/blobs'
 
 const __filename = typeof globalThis.__filename === 'string'
   ? globalThis.__filename
-  : (import.meta.url && import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : path.join(process.cwd(), 'server', 'index.js'))
+  : (import.meta.url && import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : path.join(process.cwd(), 'server', 'db.js'))
 const __dirname = typeof globalThis.__dirname === 'string'
   ? globalThis.__dirname
   : path.dirname(__filename)
+
 const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data')
 const storePath = path.join(dataDir, 'store.json')
 const STORE_KEY = 'store'
 const UPLOADS_KEY_PREFIX = 'uploads/'
 const IS_NETLIFY = Boolean(process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT || process.env.AWS_LAMBDA_FUNCTION_NAME)
 
-let blobStorePromise = null
+let blobStore = null
+let blobStoreResolved = false
 let initPromise = null
+let memoryStore = globalThis.__anaikaMemoryStore || null
 
-async function getBlobStore() {
-  if (!blobStorePromise) {
-    blobStorePromise = import('@netlify/blobs').then(({ getStore }) =>
-      getStore({ name: 'anaika-store', consistency: 'strong' }),
-    )
+function getBlobStore() {
+  if (blobStoreResolved) return blobStore
+  blobStoreResolved = true
+  try {
+    const options = { name: 'anaika-store', consistency: 'strong' }
+    // Permite configuración manual si el entorno automático de Netlify no está disponible.
+    const siteID = process.env.NETLIFY_SITE_ID || process.env.SITE_ID
+    const token = process.env.NETLIFY_BLOBS_TOKEN || process.env.NETLIFY_API_TOKEN
+    if (siteID && token) {
+      options.siteID = siteID
+      options.token = token
+    }
+    blobStore = getNetlifyStore(options)
+  } catch (error) {
+    console.warn('[db] Netlify Blobs no disponible, usando memoria temporal:', error.message)
+    blobStore = null
   }
-  return blobStorePromise
+  return blobStore
 }
 
 function ensureDir() {
@@ -49,14 +64,27 @@ async function writeStoreLocal(data) {
 }
 
 async function readStoreBlob() {
-  const store = await getBlobStore()
-  const value = await store.get(STORE_KEY, { type: 'json' })
-  return value ?? null
+  const store = getBlobStore()
+  if (!store) return memoryStore
+  try {
+    const value = await store.get(STORE_KEY, { type: 'json' })
+    return value ?? memoryStore
+  } catch (error) {
+    console.warn('[db] No se pudo leer Blobs, usando memoria temporal:', error.message)
+    return memoryStore
+  }
 }
 
 async function writeStoreBlob(data) {
-  const store = await getBlobStore()
-  await store.setJSON(STORE_KEY, data)
+  memoryStore = data
+  globalThis.__anaikaMemoryStore = data
+  const store = getBlobStore()
+  if (!store) return
+  try {
+    await store.setJSON(STORE_KEY, data)
+  } catch (error) {
+    console.warn('[db] No se pudo guardar en Blobs, queda en memoria temporal:', error.message)
+  }
 }
 
 export async function readStore() {
@@ -74,8 +102,10 @@ export async function initStore(createInitial) {
       if (!store) {
         store = createInitial()
         await writeStore(store)
-        console.log('[db] Base de datos inicial creada', IS_NETLIFY ? '(Netlify Blobs)' : `en ${storePath}`)
+        console.log('[db] Base de datos inicial creada', IS_NETLIFY ? '(Netlify)' : `en ${storePath}`)
       }
+      memoryStore = store
+      globalThis.__anaikaMemoryStore = store
       return store
     })()
   }
@@ -92,10 +122,20 @@ export async function mutateStore(mutator) {
 
 export async function saveUpload(filename, buffer, contentType) {
   if (IS_NETLIFY) {
-    const store = await getBlobStore()
-    await store.set(`${UPLOADS_KEY_PREFIX}${filename}`, buffer, {
-      metadata: { contentType },
-    })
+    const store = getBlobStore()
+    if (store) {
+      try {
+        await store.set(`${UPLOADS_KEY_PREFIX}${filename}`, buffer, {
+          metadata: { contentType },
+        })
+        return `/uploads/${filename}`
+      } catch (error) {
+        console.warn('[db] No se pudo guardar upload en Blobs:', error.message)
+      }
+    }
+    // Fallback memoria (no persistente)
+    const mem = (globalThis.__anaikaUploads = globalThis.__anaikaUploads || new Map())
+    mem.set(filename, { buffer: Buffer.from(buffer), contentType })
     return `/uploads/${filename}`
   }
   const uploadsDir = process.env.UPLOAD_DIR
@@ -108,13 +148,23 @@ export async function saveUpload(filename, buffer, contentType) {
 
 export async function readUpload(filename) {
   if (IS_NETLIFY) {
-    const store = await getBlobStore()
-    const result = await store.getWithMetadata(`${UPLOADS_KEY_PREFIX}${filename}`, { type: 'arrayBuffer' })
-    if (!result || !result.data) return null
-    return {
-      buffer: Buffer.from(result.data),
-      contentType: result.metadata?.contentType || 'application/octet-stream',
+    const store = getBlobStore()
+    if (store) {
+      try {
+        const result = await store.getWithMetadata(`${UPLOADS_KEY_PREFIX}${filename}`, { type: 'arrayBuffer' })
+        if (result && result.data) {
+          return {
+            buffer: Buffer.from(result.data),
+            contentType: result.metadata?.contentType || 'application/octet-stream',
+          }
+        }
+      } catch (error) {
+        console.warn('[db] No se pudo leer upload de Blobs:', error.message)
+      }
     }
+    const mem = globalThis.__anaikaUploads
+    const hit = mem && mem.get(filename)
+    return hit || null
   }
   const uploadsDir = process.env.UPLOAD_DIR
     ? path.resolve(process.env.UPLOAD_DIR)
