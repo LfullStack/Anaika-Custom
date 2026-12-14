@@ -7,3 +7,7 @@ server/uploads/*
 !server/uploads/.gitkeep
 *.log
 .DS_Store
+
+# Carpeta local accidental (no desplegar)
+Anaika Custom Designs/
+Anaika Custom Designs
