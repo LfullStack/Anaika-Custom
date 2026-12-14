@@ -2,7 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const __filename = typeof globalThis.__filename === 'string'
+  ? globalThis.__filename
+  : (import.meta.url && import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : path.join(process.cwd(), 'server', 'index.js'))
+const __dirname = typeof globalThis.__dirname === 'string'
+  ? globalThis.__dirname
+  : path.dirname(__filename)
 const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data')
 const storePath = path.join(dataDir, 'store.json')
 const STORE_KEY = 'store'

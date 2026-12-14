@@ -12,7 +12,12 @@ import { seedProducts, seedSettings } from './seed-data.js'
 import { createToken, adminEmail, requireAdmin, verifyCredentials, verifyToken } from './auth.js'
 import { createPaymentIntent, provider as paymentProvider } from './payments.js'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const __filename = typeof globalThis.__filename === 'string'
+  ? globalThis.__filename
+  : (import.meta.url && import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : path.join(process.cwd(), 'server', 'index.js'))
+const __dirname = typeof globalThis.__dirname === 'string'
+  ? globalThis.__dirname
+  : path.dirname(__filename)
 const rootDir = path.resolve(__dirname, '..')
 const distDir = path.join(rootDir, 'dist')
 const uploadsDir = process.env.UPLOAD_DIR
