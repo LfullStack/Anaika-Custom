@@ -7,7 +7,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { initStore, readStore, writeStore } from './db.js'
+import { initStore, readStore, writeStore, mutateStore, saveUpload, readUpload, isNetlify } from './db.js'
 import { seedProducts, seedSettings } from './seed-data.js'
 import { createToken, adminEmail, requireAdmin, verifyCredentials, verifyToken } from './auth.js'
 import { createPaymentIntent, provider as paymentProvider } from './payments.js'
@@ -20,9 +20,10 @@ const uploadsDir = process.env.UPLOAD_DIR
   : path.join(__dirname, 'uploads')
 const PORT = Number(process.env.PORT || 5174)
 const isProduction = process.env.NODE_ENV === 'production'
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+const MAX_UPLOAD_BYTES = (process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME) ? 4 * 1024 * 1024 : 8 * 1024 * 1024
+const IS_SERVERLESS = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME)
 
-if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true })
+if (!IS_SERVERLESS && !fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true })
 
 function settingsFromEnv() {
   return {
@@ -40,19 +41,27 @@ function settingsFromEnv() {
   }
 }
 
-const store = initStore(() => ({
-  products: seedProducts,
-  orders: [],
-  subscribers: [],
-  messages: [],
-  settings: settingsFromEnv(),
-  createdAt: new Date().toISOString(),
-}))
+let storeReady = null
 
-// Completa claves nuevas sin borrar datos existentes.
-if (!store.settings) {
-  store.settings = settingsFromEnv()
-  writeStore(store)
+export async function ensureStore() {
+  if (!storeReady) {
+    storeReady = initStore(() => ({
+      products: seedProducts,
+      orders: [],
+      subscribers: [],
+      messages: [],
+      settings: settingsFromEnv(),
+      createdAt: new Date().toISOString(),
+    })).then(async (store) => {
+      // Completa claves nuevas sin borrar datos existentes.
+      if (!store.settings) {
+        store.settings = settingsFromEnv()
+        await writeStore(store)
+      }
+      return store
+    })
+  }
+  return storeReady
 }
 
 const app = express()
@@ -67,14 +76,7 @@ app.use((_req, res, next) => {
 })
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, uploadsDir),
-    filename: (_req, file, cb) => {
-      const extension =
-        file.mimetype === 'image/png' ? 'png' : file.mimetype === 'image/webp' ? 'webp' : 'jpg'
-      cb(null, `${Date.now()}-${crypto.randomUUID()}.${extension}`)
-    },
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp']
@@ -85,11 +87,8 @@ const upload = multer({
   },
 })
 
-function hasValidSignature(filePath, mimetype) {
-  const fd = fs.openSync(filePath, 'r')
-  const buffer = Buffer.alloc(12)
-  fs.readSync(fd, buffer, 0, 12, 0)
-  fs.closeSync(fd)
+function hasValidSignature(buffer, mimetype) {
+  if (!buffer || buffer.length < 12) return false
   if (mimetype === 'image/jpeg') return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
   if (mimetype === 'image/png') return buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
   if (mimetype === 'image/webp') {
@@ -282,12 +281,22 @@ function generateOrderNumber() {
 
 // ---------------- Público ----------------
 
+// Inicializa store (necesario en serverless / cold start)
+app.use(async (_req, _res, next) => {
+  try {
+    await ensureStore()
+    next()
+  } catch (err) {
+    next(err)
+  }
+})
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'anaika-store', paymentProvider })
 })
 
-app.get('/api/products', (req, res) => {
-  const current = readStore()
+app.get('/api/products', async (req, res) => {
+  const current = await readStore()
   const { category, q, sort, available } = req.query
   let products = current.products.filter((product) => product.active)
   if (category) {
@@ -306,8 +315,8 @@ app.get('/api/products', (req, res) => {
   res.json({ products: products.map(publicProduct) })
 })
 
-app.get('/api/products/:slug', (req, res) => {
-  const current = readStore()
+app.get('/api/products/:slug', async (req, res) => {
+  const current = await readStore()
   const product = current.products.find(
     (item) => item.active && (item.slug === req.params.slug || item.id === req.params.slug),
   )
@@ -315,12 +324,12 @@ app.get('/api/products/:slug', (req, res) => {
   res.json({ product: publicProduct(product) })
 })
 
-app.get('/api/settings', (_req, res) => {
-  res.json({ settings: publicSettings(readStore().settings) })
+app.get('/api/settings', async (_req, res) => {
+  const s = await readStore(); res.json({ settings: publicSettings(s.settings) })
 })
 
 app.post('/api/uploads', (req, res) => {
-  upload.single('image')(req, res, (error) => {
+  upload.single('image')(req, res, async (error) => {
     if (error) {
       const message =
         error.code === 'LIMIT_FILE_SIZE'
@@ -329,12 +338,38 @@ app.post('/api/uploads', (req, res) => {
       return res.status(400).json({ error: message })
     }
     if (!req.file) return res.status(400).json({ error: 'Selecciona una imagen.' })
-    if (!hasValidSignature(req.file.path, req.file.mimetype)) {
-      fs.unlinkSync(req.file.path)
+    const buffer = req.file.buffer
+    if (!hasValidSignature(buffer, req.file.mimetype)) {
       return res.status(400).json({ error: 'El archivo no es una imagen válida.' })
     }
-    res.status(201).json({ url: `/uploads/${req.file.filename}` })
+    const extension =
+      req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg'
+    const filename = `${Date.now()}-${crypto.randomUUID()}.${extension}`
+    try {
+      const url = await saveUpload(filename, buffer, req.file.mimetype)
+      res.status(201).json({ url })
+    } catch (err) {
+      console.error('[upload]', err)
+      res.status(500).json({ error: 'No pudimos guardar la imagen.' })
+    }
   })
+})
+
+// Sirve uploads desde el store (Netlify Blobs) o disco local
+app.get('/uploads/:filename', async (req, res) => {
+  const filename = String(req.params.filename || '')
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return res.status(400).json({ error: 'Nombre inválido.' })
+  try {
+    const file = await readUpload(filename)
+    if (!file) return res.status(404).json({ error: 'Archivo no encontrado.' })
+    res.setHeader('Content-Type', file.contentType)
+    res.setHeader('Cache-Control', 'public, max-age=604800')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.send(file.buffer)
+  } catch (err) {
+    console.error('[upload-read]', err)
+    res.status(500).json({ error: 'No pudimos cargar la imagen.' })
+  }
 })
 
 app.post('/api/orders', async (req, res) => {
@@ -344,7 +379,7 @@ app.post('/api/orders', async (req, res) => {
   }
 
   const payload = parsed.data
-  const current = readStore()
+  const current = await readStore()
   const stockNeeded = new Map()
   const items = []
 
@@ -428,33 +463,33 @@ app.post('/api/orders', async (req, res) => {
     if (product) product.stock = Math.max(0, product.stock - item.quantity)
   }
   current.orders.unshift(order)
-  writeStore(current)
+  await writeStore(current)
 
   res.status(201).json({ order, whatsapp: publicSettings(current.settings).whatsapp })
 })
 
-app.post('/api/subscribers', (req, res) => {
+app.post('/api/subscribers', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase()
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'Ingresa un correo válido.' })
   }
-  const current = readStore()
+  const current = await readStore()
   if (current.subscribers.some((item) => item.email === email)) {
     return res.status(200).json({ message: 'Ya estás en la lista.' })
   }
   current.subscribers.push({ email, createdAt: new Date().toISOString() })
-  writeStore(current)
+  await writeStore(current)
   res.status(201).json({ message: 'Ahora haces parte de la lista ANAIKA.' })
 })
 
-app.post('/api/contact', (req, res) => {
+app.post('/api/contact', async (req, res) => {
   const name = String(req.body?.name || '').trim()
   const email = String(req.body?.email || '').trim()
   const message = String(req.body?.message || '').trim()
   if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || message.length < 5) {
     return res.status(400).json({ error: 'Completa todos los campos para enviar tu mensaje.' })
   }
-  const current = readStore()
+  const current = await readStore()
   current.messages.unshift({
     id: `msg_${crypto.randomUUID()}`,
     name,
@@ -463,12 +498,12 @@ app.post('/api/contact', (req, res) => {
     createdAt: new Date().toISOString(),
     read: false,
   })
-  writeStore(current)
+  await writeStore(current)
   res.status(201).json({ message: 'Mensaje enviado. Te responderemos muy pronto.' })
 })
 
-app.get('/sitemap.xml', (req, res) => {
-  const current = readStore()
+app.get('/sitemap.xml', async (req, res) => {
+  const current = await readStore()
   const base = `${req.protocol}://${req.get('host')}`
   const staticRoutes = ['/', '/tienda', '/personalizar', '/nosotros', '/contacto', '/preguntas-frecuentes', '/envios', '/cambios']
   const urls = [
@@ -498,15 +533,15 @@ app.get('/api/admin/me', (req, res) => {
   res.json({ email: payload.sub })
 })
 
-app.get('/api/admin/products', requireAdmin, (_req, res) => {
-  res.json({ products: readStore().products })
+app.get('/api/admin/products', requireAdmin, async (_req, res) => {
+  const s = await readStore(); res.json({ products: s.products })
 })
 
-app.post('/api/admin/products', requireAdmin, (req, res) => {
+app.post('/api/admin/products', requireAdmin, async (req, res) => {
   const normalized = normalizeProductInput(req.body)
   const parsed = productSchema().safeParse(normalized)
   if (!parsed.success) return res.status(400).json({ error: 'Producto inválido.', details: parsed.error.flatten() })
-  const current = readStore()
+  const current = await readStore()
   if (current.products.some((product) => product.slug === normalized.slug)) {
     return res.status(409).json({ error: 'Ya existe un producto con ese slug.' })
   }
@@ -516,12 +551,12 @@ app.post('/api/admin/products', requireAdmin, (req, res) => {
     createdAt: new Date().toISOString(),
   }
   current.products.unshift(product)
-  writeStore(current)
+  await writeStore(current)
   res.status(201).json({ product })
 })
 
-app.put('/api/admin/products/:id', requireAdmin, (req, res) => {
-  const current = readStore()
+app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
+  const current = await readStore()
   const index = current.products.findIndex((product) => product.id === req.params.id)
   if (index === -1) return res.status(404).json({ error: 'Producto no encontrado.' })
   const normalized = normalizeProductInput(req.body)
@@ -531,38 +566,38 @@ app.put('/api/admin/products/:id', requireAdmin, (req, res) => {
     return res.status(409).json({ error: 'Ya existe otro producto con ese slug.' })
   }
   current.products[index] = { ...current.products[index], ...normalized }
-  writeStore(current)
+  await writeStore(current)
   res.json({ product: current.products[index] })
 })
 
-app.delete('/api/admin/products/:id', requireAdmin, (req, res) => {
-  const current = readStore()
+app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
+  const current = await readStore()
   const index = current.products.findIndex((product) => product.id === req.params.id)
   if (index === -1) return res.status(404).json({ error: 'Producto no encontrado.' })
   current.products.splice(index, 1)
-  writeStore(current)
+  await writeStore(current)
   res.json({ ok: true })
 })
 
-app.get('/api/admin/orders', requireAdmin, (_req, res) => {
-  res.json({ orders: readStore().orders })
+app.get('/api/admin/orders', requireAdmin, async (_req, res) => {
+  const s = await readStore(); res.json({ orders: s.orders })
 })
 
-app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {
+app.patch('/api/admin/orders/:id', requireAdmin, async (req, res) => {
   const status = String(req.body?.status || '')
   const allowed = ['pendiente', 'confirmado', 'en producción', 'enviado', 'entregado', 'cancelado']
   if (!allowed.includes(status)) return res.status(400).json({ error: 'Estado no válido.' })
-  const current = readStore()
+  const current = await readStore()
   const order = current.orders.find((item) => item.id === req.params.id)
   if (!order) return res.status(404).json({ error: 'Pedido no encontrado.' })
   order.status = status
   order.updatedAt = new Date().toISOString()
-  writeStore(current)
+  await writeStore(current)
   res.json({ order })
 })
 
-app.get('/api/admin/designs', requireAdmin, (_req, res) => {
-  const current = readStore()
+app.get('/api/admin/designs', requireAdmin, async (_req, res) => {
+  const current = await readStore()
   const designs = current.orders.flatMap((order) =>
     order.items
       .filter((item) => item.personalization)
@@ -585,8 +620,8 @@ app.get('/api/admin/designs', requireAdmin, (_req, res) => {
   res.json({ designs })
 })
 
-app.get('/api/admin/stats', requireAdmin, (_req, res) => {
-  const current = readStore()
+app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
+  const current = await readStore()
   const activeOrders = current.orders.filter((order) => order.status !== 'cancelado')
   res.json({
     stats: {
@@ -608,33 +643,36 @@ app.get('/api/admin/stats', requireAdmin, (_req, res) => {
   })
 })
 
-app.get('/api/admin/messages', requireAdmin, (_req, res) => {
-  res.json({ messages: readStore().messages, subscribers: readStore().subscribers })
+app.get('/api/admin/messages', requireAdmin, async (_req, res) => {
+  const s = await readStore(); res.json({ messages: s.messages, subscribers: s.subscribers })
 })
 
-app.get('/api/admin/settings', requireAdmin, (_req, res) => {
-  res.json({ settings: readStore().settings })
+app.get('/api/admin/settings', requireAdmin, async (_req, res) => {
+  const s = await readStore(); res.json({ settings: s.settings })
 })
 
-app.put('/api/admin/settings', requireAdmin, (req, res) => {
+app.put('/api/admin/settings', requireAdmin, async (req, res) => {
   const parsed = settingsSchema.safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ error: 'Configuración inválida.', details: parsed.error.flatten() })
-  const current = readStore()
+  const current = await readStore()
   current.settings = { ...current.settings, ...parsed.data }
-  writeStore(current)
+  await writeStore(current)
   res.json({ settings: current.settings })
 })
 
 // ---------------- Archivos y SPA ----------------
 
-app.use(
-  '/uploads',
-  express.static(uploadsDir, {
-    fallthrough: false,
-    maxAge: isProduction ? '7d' : 0,
-    setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
-  }),
-)
+// En Netlify, /uploads/:filename lo maneja la ruta de arriba (Blobs). En local, servimos el disco.
+if (!IS_SERVERLESS) {
+  app.use(
+    '/uploads',
+    express.static(uploadsDir, {
+      fallthrough: true,
+      maxAge: isProduction ? '7d' : 0,
+      setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
+    }),
+  )
+}
 
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir, { maxAge: isProduction ? '1h' : 0 }))
@@ -650,9 +688,18 @@ app.use((error, _req, res, _next) => {
   res.status(500).json({ error: 'Ocurrió un error inesperado. Intenta de nuevo.' })
 })
 
-app.listen(PORT, () => {
-  console.log(`[api] ANAIKA escuchando en http://localhost:${PORT}`)
-  if (!fs.existsSync(distDir)) {
-    console.log('[api] En desarrollo, abre la tienda desde http://localhost:5173')
-  }
-})
+export { app }
+
+export async function startServer() {
+  await ensureStore()
+  return app.listen(PORT, () => {
+    console.log(`[api] ANAIKA escuchando en http://localhost:${PORT}`)
+    if (!fs.existsSync(distDir)) {
+      console.log('[api] En desarrollo, abre la tienda desde http://localhost:5173')
+    }
+  })
+}
+
+if (!IS_SERVERLESS) {
+  startServer()
+}

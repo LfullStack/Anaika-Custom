@@ -153,14 +153,53 @@ anaika/
 └─ vite.config.ts          # Proxy /api y /uploads hacia Express
 ```
 
+## Despliegue en Netlify (gratis, funcional)
+
+El proyecto está adaptado para Netlify: el frontend se publica en `dist/` y la API Express corre como **Netlify Function** (serverless). Los datos y las imágenes subidas se guardan en **Netlify Blobs** (persistente), no en el disco local.
+
+### Pasos
+1. Sube el repo a GitHub (ya hecho: `LfullStack/Anaika-Custom`).
+2. En Netlify: **Add new site → Import an existing project** → GitHub → selecciona el repo.
+3. Netlify detecta `netlify.toml` automáticamente:
+   - Build command: `npm run build`
+   - Publish directory: `dist`
+   - Functions: `netlify/functions`
+4. En **Site configuration → Environment variables** agrega (ver abajo).
+5. Deploy. La tienda queda en `https://TU-SITIO.netlify.app`.
+
+> Importante: habilita/usa **Netlify Blobs** (viene incluido en los planes de Netlify; el plan gratuito lo soporta). Sin Blobs la función no podrá guardar pedidos/productos.
+
+### Variables de entorno en Netlify (Site settings → Environment variables)
+
+| Variable | Valor |
+| --- | --- |
+| `ADMIN_EMAIL` | `admin@anaika.co` (o tu correo) |
+| `ADMIN_PASSWORD` | una contraseña segura (cámbiala) |
+| `AUTH_SECRET` | un texto largo y aleatorio |
+| `STORE_WHATSAPP` | `573332734506` |
+| `STORE_EMAIL` | `anaisgraterol2006@gmail.com` |
+| `STORE_INSTAGRAM` | `https://www.instagram.com/anaika1.0/` |
+| `STORE_TIKTOK` | `https://www.tiktok.com/@anaika.1` |
+| `STORE_CITY` | `Cartagena (Bolívar), Colombia` |
+| `STORE_ADDRESS` | `Cartagena (Bolívar), Colombia` |
+| `SHIPPING_COST` | `15000` |
+| `FREE_SHIPPING_THRESHOLD` | `300000` |
+| `PAYMENT_PROVIDER` | `none` |
+
+### Notas importantes (Netlify)
+- **Persistencia:** se usa Netlify Blobs (clave `store` para datos y `uploads/*` para imágenes). Esto reemplaza `server/data/store.json` y `server/uploads/` en producción.
+- **Límite de subida:** en Netlify Functions el body está limitado (~6 MB). El personalizador acepta imágenes de hasta **4 MB** en Netlify (8 MB en local/Docker).
+- **Primer arranque:** si no hay datos en Blobs, se crea el catálogo demo + ajustes desde las variables de entorno.
+- **Sitemap:** `/sitemap.xml` se sirve por la función (redirigido en `netlify.toml`).
+- Si ves que no carga la data, revisa **Functions logs** en Netlify y confirma que las variables estén definidas y el deploy terminó bien.
+
 ## Antes de publicar
 
 1. Sustituye el catálogo, precios, fotos y testimonios de ejemplo.
 2. Cambia las credenciales del panel y define un `AUTH_SECRET` largo y aleatorio.
-3. Configura el número de WhatsApp, correo, redes y datos del atelier reales.
-4. Sirve la tienda por HTTPS y respalda `server/data/store.json` y `server/uploads/`.
-5. Considera migrar de JSON a una base de datos si esperas tráfico o escrituras concurrentes altas.
-6. Revisa las políticas de envío, cambios y tratamiento de datos con el negocio.
+3. Confirma número de WhatsApp, correo, redes, dirección/horario y políticas reales.
+4. Revisa las políticas de envío, cambios y tratamiento de datos con el negocio.
+5. Para Docker/VPS: respalda `server/data/store.json` y `server/uploads/` (o el volumen). Para Netlify: los datos viven en Netlify Blobs.
 
 ## Créditos
 
