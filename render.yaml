@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: anaika-store
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        value: admin@anaika.co
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: STORE_WHATSAPP
+        value: "573332734506"
+      - key: STORE_EMAIL
+        value: anaisgraterol2006@gmail.com
+      - key: STORE_INSTAGRAM
+        value: https://www.instagram.com/anaika1.0/
+      - key: STORE_TIKTOK
+        value: https://www.tiktok.com/@anaika.1
+      - key: STORE_CITY
+        value: Cartagena (Bolívar), Colombia
+      - key: STORE_ADDRESS
+        value: Cartagena (Bolívar), Colombia
+      - key: SHIPPING_COST
+        value: "15000"
+      - key: FREE_SHIPPING_THRESHOLD
+        value: "300000"
+      - key: PAYMENT_PROVIDER
+        value: none
+    disk:
+      name: anaika-data
+      mountPath: /var/data
+      sizeGB: 1
